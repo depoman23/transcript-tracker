@@ -144,6 +144,19 @@
         .step[aria-pressed="true"] svg { display: block; }
         .step:active { transform: scale(0.97); }
 
+        /* post-depo pipeline (status written by the /jobs skill) */
+        .pipe { margin-top: 12px; padding-top: 10px; border-top: 0.5px solid var(--sep); }
+        .pipe-hdr { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--label4); margin-bottom: 6px; }
+        .pipe-list { display: flex; gap: 6px; flex-wrap: wrap; }
+        .pill { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 10px; border-radius: 14px; border: none; font-size: 12px; font-weight: 600; font-family: inherit; cursor: pointer; }
+        .pill i { width: 7px; height: 7px; border-radius: 4px; background: currentColor; flex: 0 0 auto; }
+        .pill small { font-size: 11px; font-weight: 500; opacity: 0.85; }
+        .pill:active { transform: scale(0.97); }
+        .p-g { color: var(--g); background: var(--g-bg); }
+        .p-y { color: var(--y); background: var(--y-bg); }
+        .p-r { color: var(--r); background: var(--r-bg); }
+        .p-n { color: var(--label4); background: var(--fill); text-decoration: line-through; }
+
         /* billed rows */
         .billed { display: flex; align-items: center; gap: 12px; padding: 6px 12px 6px 16px; min-height: 56px; cursor: pointer; }
         .billed + .billed { box-shadow: inset 60px 0.5px 0 -59.5px var(--sep); }
@@ -270,6 +283,7 @@
         <div class="legend">
             <span><span class="dot txt" aria-hidden="true"></span>Page count read from transcript TXT</span>
             <span><span class="dot manual" aria-hidden="true"></span>Page count typed in by hand</span>
+            <span>Steps: <b style="color:var(--g)">green</b> done · <b style="color:var(--y)">yellow</b> running or waiting · <b style="color:var(--r)">red</b> not started · tap a step to mark done / n/a</span>
         </div>
     </main>
 </div>
@@ -573,6 +587,7 @@ function activeCard(t) {
                 ${uploads.map(x => `<span class="upload">${esc(x)}</span>`).join('')}
             </div>
             <div class="steps">${steps}</div>
+            ${pipelineHtml(t)}
         </div>
     </div>`;
 }
@@ -592,6 +607,62 @@ function billedRow(t) {
         <div class="billed-pgs">${t.pages ?? '—'} pgs</div>
         ${CHEV_SVG}
     </div>`;
+}
+
+// ============================================================
+// POST-DEPO PIPELINE — status lives in transcripts.pipeline, written by /jobs
+// green = done · yellow = running or waiting on an input · red = not started
+// Each entry: { s: 'done'|'run'|'wait'|'todo'|'na', at, note }
+// ============================================================
+const isPlanet = t => /planet/i.test(t.agency || '');
+const PIPELINE = [
+    { k: 'audio',     label: 'Audio cleanup' },
+    { k: 'rtfeeds',   label: 'RT feeds' },
+    { k: 'rough',     label: 'Rough emails', when: t => !isPlanet(t) },
+    { k: 'planeteod', label: 'Planet EOD',   when: isPlanet },
+    { k: 'preflight', label: 'Preflight' },
+    { k: 'asr',       label: 'ASR' },
+    { k: 'check',     label: 'Check',    waitsFor: 'ASCII' },
+    { k: 'correct',   label: 'Correct',  waitsFor: 'proofed PDF' },
+    { k: 'jobsheet',  label: 'Jobsheet', waitsFor: 'final', when: isPlanet },
+];
+const PIPE_CLS = { done: 'p-g', run: 'p-y', wait: 'p-y', todo: 'p-r', na: 'p-n' };
+
+function pipeState(t, step) {
+    const e = (t.pipeline || {})[step.k];
+    if (e && e.s) return e;
+    return step.waitsFor ? { s: 'wait', note: 'needs ' + step.waitsFor } : { s: 'todo' };
+}
+
+function pipelineHtml(t) {
+    // only once the depo has happened, and only for jobs taken since tracking began (10/25/26)
+    // (or any older job /jobs or a tap has already written steps for)
+    if (!t.date_taken || parseDate(t.date_taken) > todayMidnight()) return '';
+    if (t.date_taken < '2026-10-25' && !Object.keys(t.pipeline || {}).length) return '';
+    const pills = PIPELINE.filter(s => !s.when || s.when(t)).map(s => {
+        const st = pipeState(t, s);
+        const sub = st.note || (st.s === 'run' ? 'running' : st.s === 'na' ? 'n/a' : '');
+        const word = { done: 'done', run: 'running', wait: 'waiting', todo: 'not started', na: 'not applicable' }[st.s] || st.s;
+        return `<button class="pill ${PIPE_CLS[st.s] || 'p-r'}" title="${esc(s.label + ': ' + word + (st.note ? ' (' + st.note + ')' : ''))}"
+            onclick="event.stopPropagation(); pipeTap('${t.id}','${s.k}')"><i aria-hidden="true"></i>${esc(s.label)}${sub ? ` <small>${esc(sub)}</small>` : ''}<span class="sr"> — ${esc(word)}</span></button>`;
+    }).join('');
+    return `<div class="pipe"><div class="pipe-hdr">After the depo</div><div class="pipe-list">${pills}</div></div>`;
+}
+
+// Tap cycles a manual override: done -> n/a -> back to automatic
+async function pipeTap(id, k) {
+    const t = allTranscripts.find(x => x.id === id);
+    if (!t) return;
+    const p = Object.assign({}, t.pipeline || {});
+    const cur = p[k] && p[k].s;
+    const now = new Date().toISOString();
+    if (cur === 'done') p[k] = { s: 'na', at: now, by: 'tap' };
+    else if (cur === 'na') delete p[k];
+    else p[k] = { s: 'done', at: now, by: 'tap' };
+    const { error } = await supabaseClient.from('transcripts').update({ pipeline: p }).eq('id', id);
+    if (error) { alert('Update failed: ' + error.message); return; }
+    t.pipeline = p;
+    applyFilters();
 }
 
 // ============================================================
